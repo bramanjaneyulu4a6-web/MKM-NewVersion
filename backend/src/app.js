@@ -37,8 +37,12 @@ if (!fs.existsSync(uploadsDir)) {
 // This ensures every request gets the 'Access-Control-Allow-Origin' header immediately.
 // credentials: true is required for Socket.io and Auth cookies.
 app.use(cors({
-  // Must match your Vite ports exactly
-  origin: ["http://localhost:5173", "http://localhost:5174"], 
+  origin: [
+    "http://localhost:5173",
+    "http://localhost:5174",
+    "https://mkm-newversion-client.vercel.app",
+    "https://mkm-newversion-admin.vercel.app"
+  ],
   credentials: true, // Required to match the frontend 'withCredentials: true'
   methods: ["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"]
 }));

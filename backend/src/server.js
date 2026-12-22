@@ -18,7 +18,12 @@ const server = http.createServer(app);
 // Initialize Socket.io with correct CORS for your Admin (5173) and Client (5174)
 const io = new Server(server, { 
   cors: { 
-    origin: ["http://localhost:5174", "http://localhost:5173"],
+   origin: [
+    "http://localhost:5173",
+    "http://localhost:5174",
+    "https://mkm-newversion-client.vercel.app",
+    "https://mkm-newversion-admin.vercel.app"
+  ],
     methods: ["GET", "POST"],
     credentials: true // FIXED: This allows the browser to sync with the backend
   } 
