@@ -1,6 +1,6 @@
 import { io } from "socket.io-client";
 
-const SOCKET_URL = "http://your-api-url:5000"; // Replace with your backend URL
+const SOCKET_URL = import.meta.env.VITE_SOCKET_URL || "https://mkm-newversion.onrender.com";
 
 export const socket = io(SOCKET_URL, {
   autoConnect: false, // We connect manually after login
