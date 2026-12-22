@@ -1,0 +1,340 @@
+
+
+
+
+import express from "express";
+import mongoose from "mongoose";
+import { authorize } from "../middleware/auth.js";
+import { 
+  Distribution, 
+  GodownStock, 
+  Indent, 
+  Notification, 
+  PurchaseOrder 
+} from "../models/FlowModels.js";
+
+export const procurementRoutes = express.Router();
+const adminOnly = authorize(["admin"]);
+const anyUser = authorize(["admin", "user"]);
+
+// --- STOCK UTILITY & VALIDATION ROUTES ---
+
+/**
+ * @route   GET /api/procurement/stock-balance
+ * @desc    Checks available quantity in a specific godown. 
+ * Crucial for preventing over-transferring.
+ */
+procurementRoutes.get("/stock-balance", anyUser, async (req, res) => {
+  try {
+    const { godownId, stockItemId } = req.query;
+    
+    if (!godownId || !stockItemId) {
+      return res.status(400).json({ message: "Missing godownId or stockItemId" });
+    }
+
+    const stock = await GodownStock.findOne({ godownId, stockItemId });
+    
+    res.json({ 
+      availableQty: stock ? stock.qtyBaseUnit : 0 
+    });
+  } catch (error) {
+    res.status(500).json({ message: "Balance check failed", error: error.message });
+  }
+});
+
+/**
+ * @route   GET /api/procurement/my-stock
+ * @desc    Fetch user-specific godown stock with full item, unit, and group details.
+ */
+procurementRoutes.get("/my-stock", anyUser, async (req, res) => {
+  try {
+    const userGodownId = req.user.godownId; 
+    if (!userGodownId) {
+      return res.status(403).json({ message: "No Godown assigned to this user." });
+    }
+
+    const docs = await GodownStock.find({ godownId: userGodownId })
+      .populate({
+        path: "stockItemId",
+        populate: [
+          { path: "unitId", select: "symbol" },
+          { path: "stockGroupId", select: "name" } 
+        ]
+      });
+      
+    res.json(docs);
+  } catch (error) {
+    res.status(500).json({ message: "Fetch failed", error: error.message });
+  }
+});
+
+// --- INDENT ROUTES ---
+
+procurementRoutes.get("/indents", adminOnly, async (_req, res) => {
+  try {
+    const indents = await Indent.find().sort({ createdAt: -1 });
+    res.json(indents);
+  } catch (error) {
+    res.status(500).json({ message: "Fetch failed", error: error.message });
+  }
+});
+
+procurementRoutes.get("/indents/:id/preview", adminOnly, async (req, res) => {
+  try {
+    const indent = await Indent.findById(req.params.id).populate("items.stockItemId");
+    if (!indent) return res.status(404).json({ message: "Indent not found" });
+    return res.json(indent);
+  } catch (error) {
+    res.status(500).json({ message: "Preview failed", error: error.message });
+  }
+});
+
+procurementRoutes.post("/indents", adminOnly, async (req, res) => {
+  try {
+    const totalAmount = (req.body.items || []).reduce(
+      (sum, it) => sum + (it.amount || it.orderedQty * it.unitPrice || 0), 
+      0
+    );
+    const indent = await Indent.create({
+      indentNo: `IND-${Date.now()}`,
+      createdBy: req.user.sub,
+      items: req.body.items || [],
+      totalAmount
+    });
+    res.status(201).json(indent);
+  } catch (error) {
+    res.status(500).json({ message: "Indent creation failed", error: error.message });
+  }
+});
+
+procurementRoutes.post("/indents/:id/mark-purchased", adminOnly, async (req, res) => {
+  try {
+    const indent = await Indent.findByIdAndUpdate(
+      req.params.id, 
+      { status: "purchased" }, 
+      { new: true }
+    );
+    res.json(indent);
+  } catch (error) {
+    res.status(500).json({ message: "Update failed", error: error.message });
+  }
+});
+
+// --- PURCHASE ORDER ROUTES ---
+
+procurementRoutes.get("/purchase-orders", adminOnly, async (_req, res) => {
+  try {
+    const orders = await PurchaseOrder.find()
+      .populate({
+        path: 'indentId',
+        select: 'indentNo createdAt' 
+      }) 
+      .sort({ updatedAt: -1 }); 
+    res.json(orders);
+  } catch (error) {
+    res.status(500).json({ message: "Fetch failed", error: error.message });
+  }
+});
+
+procurementRoutes.post("/purchase-orders", adminOnly, async (req, res) => {
+  const session = await mongoose.startSession();
+  try {
+    await session.withTransaction(async () => {
+      const totalAmount = (req.body.items || []).reduce(
+        (sum, it) => sum + ((it.receivedQty || it.orderedQty) * it.unitPrice || 0), 
+        0
+      );
+      
+      const po = await PurchaseOrder.create(
+        [{ 
+          indentId: req.body.indentId, 
+          items: req.body.items || [], 
+          totalAmount,
+          receivedAt: req.body.receivedAt || new Date(),
+          status: "pending" 
+        }], 
+        { session }
+      );
+
+      await Indent.findByIdAndUpdate(
+        req.body.indentId, 
+        { status: "stock_received" }, 
+        { session }
+      );
+      
+      res.status(201).json(po[0]);
+    });
+  } catch (error) {
+    res.status(500).json({ message: "PO Creation failed", error: error.message });
+  } finally {
+    await session.endSession();
+  }
+});
+
+// --- DISTRIBUTION & STOCK ROUTES ---
+
+procurementRoutes.post("/distributions", adminOnly, async (req, res) => {
+  const session = await mongoose.startSession();
+  const { purchaseOrderId, leftoverSourceId, allocations, leftovers } = req.body;
+  const cleanPOId = purchaseOrderId && purchaseOrderId !== "" ? purchaseOrderId : null;
+  const cleanLeftoverId = leftoverSourceId && leftoverSourceId !== "" ? leftoverSourceId : null;
+
+  try {
+    await session.withTransaction(async () => {
+      const distribution = await Distribution.create(
+        [{ 
+          purchaseOrderId: cleanPOId, 
+          leftoverSourceId: cleanLeftoverId, 
+          allocations: allocations || [], 
+          leftovers: leftovers || [] 
+        }], 
+        { session }
+      );
+
+      for (const item of (allocations || [])) {
+        await GodownStock.findOneAndUpdate(
+          { godownId: item.godownId, stockItemId: item.stockItemId },
+          { 
+            $inc: { qtyBaseUnit: item.qtyBaseUnit }, 
+            $setOnInsert: { thresholdBaseUnit: 0 } 
+          },
+          { upsert: true, session }
+        );
+      }
+
+      if (cleanPOId) {
+        await PurchaseOrder.findByIdAndUpdate(cleanPOId, { $set: { status: "distributed" } }, { session });
+      }
+
+      if (cleanLeftoverId) {
+        await Distribution.findOneAndUpdate(
+          { _id: cleanLeftoverId },
+          { $set: { "leftovers.$[].qtyBaseUnit": 0 } },
+          { session }
+        );
+      }
+
+      res.status(201).json(distribution[0]);
+    });
+  } catch (error) {
+    res.status(500).json({ message: "Distribution failed", error: error.message });
+  } finally {
+    await session.endSession();
+  }
+});
+
+/**
+ * @route   GET /api/procurement/godown-stocks
+ * @desc   Get all stocks across all godowns with full population.
+ */
+procurementRoutes.get("/godown-stocks", adminOnly, async (_req, res) => {
+  try {
+    const docs = await GodownStock.find()
+      .populate({
+        path: "stockItemId",
+        populate: [
+          { path: "unitId", select: "symbol" },
+          { path: "stockGroupId", select: "name" }
+        ]
+      })
+      .populate("godownId")
+      .sort({ updatedAt: -1 });
+    res.json(docs);
+  } catch (error) {
+    res.status(500).json({ message: "Fetch stocks failed", error: error.message });
+  }
+});
+
+/**
+ * @route   GET /api/procurement/godown-stocks/:godownId
+ * @desc   Get stock for a specific godown with full population.
+ */
+procurementRoutes.get("/godown-stocks/:godownId", adminOnly, async (req, res) => {
+  try {
+    const docs = await GodownStock.find({ godownId: req.params.godownId })
+      .populate({
+        path: "stockItemId",
+        populate: [
+          { path: "unitId", select: "symbol" },
+          { path: "stockGroupId", select: "name" }
+        ]
+      });
+    res.json(docs);
+  } catch (error) {
+    res.status(500).json({ message: "Fetch failed", error: error.message });
+  }
+});
+
+// --- LOGS & ANALYTICS ---
+
+procurementRoutes.get("/distributions/logs", adminOnly, async (_req, res) => {
+  try {
+    const logs = await Distribution.find()
+      .populate({
+        path: "purchaseOrderId",
+        populate: { path: "indentId", select: "indentNo" }
+      })
+      .sort({ createdAt: -1 });
+    res.json(logs);
+  } catch (error) {
+    res.status(500).json({ message: "Fetch logs failed", error: error.message });
+  }
+});
+
+procurementRoutes.get("/distributions/:id/details", adminOnly, async (req, res) => {
+  try {
+    const distribution = await Distribution.findById(req.params.id)
+      .populate({ path: "allocations.stockItemId", select: "name" })
+      .populate({ path: "allocations.godownId", select: "name" });
+
+    if (!distribution) return res.status(404).json({ message: "Log not found" });
+
+    const logs = distribution.allocations.map((item) => ({
+      itemId: item.stockItemId?._id,
+      itemName: item.stockItemId?.name || "Unknown Item",
+      destination: item.godownId?.name || "Direct Delivery",
+      quantity: item.qtyBaseUnit,
+    }));
+
+    res.json({ distributionId: distribution._id, logs });
+  } catch (error) {
+    res.status(500).json({ message: "Failed to fetch details", error: error.message });
+  }
+});
+
+procurementRoutes.get("/distributions/leftovers", adminOnly, async (_req, res) => {
+  try {
+    const docs = await Distribution.find().sort({ createdAt: -1 });
+    const leftovers = docs.flatMap((d) => 
+      d.leftovers.map((l) => ({ ...l.toObject(), distributionId: d._id }))
+    );
+    res.json(leftovers.filter((l) => l.qtyBaseUnit > 0));
+  } catch (error) {
+    res.status(500).json({ message: "Fetch leftovers failed", error: error.message });
+  }
+});
+
+// --- SETTINGS & DELETION ---
+
+procurementRoutes.post("/godown-stocks/:id/threshold", adminOnly, async (req, res) => {
+  try {
+    const stock = await GodownStock.findByIdAndUpdate(
+      req.params.id, 
+      { thresholdBaseUnit: req.body.thresholdBaseUnit }, 
+      { new: true }
+    );
+    res.json(stock);
+  } catch (error) {
+    res.status(500).json({ message: "Threshold update failed", error: error.message });
+  }
+});
+
+procurementRoutes.delete("/godown-stocks/:id", adminOnly, async (req, res) => {
+  try {
+    const deletedStock = await GodownStock.findByIdAndDelete(req.params.id);
+    if (!deletedStock) return res.status(404).json({ message: "Stock item not found" });
+    res.json({ message: "Stock item removed", id: req.params.id });
+  } catch (error) {
+    res.status(500).json({ message: "Delete failed", error: error.message });
+  }
+});
